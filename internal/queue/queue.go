@@ -16,8 +16,15 @@ type QueueClient struct {
 }
 
 func NewQueueClient(ctx context.Context, address string) (*QueueClient, error) {
+	return NewQueueClientWithPool(ctx, address, 200)
+}
+
+// NewQueueClientWithPool lets callers size the connection pool. Workers need
+// at least one connection per goroutine, since BLMove holds a connection while blocking.
+func NewQueueClientWithPool(ctx context.Context, address string, poolSize int) (*QueueClient, error) {
 	rds := redis.NewClient(&redis.Options{
-		Addr: address,
+		Addr:     address,
+		PoolSize: poolSize,
 	})
 	if err := rds.Ping(ctx).Err(); err != nil {
 		return nil, err

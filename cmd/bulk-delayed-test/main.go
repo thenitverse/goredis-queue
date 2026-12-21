@@ -20,7 +20,10 @@ func main() {
 		id := fmt.Sprintf("bulk-test-%03d", i)
 
 		err := q.EnqueueDelayed(
-			ctx, id, fmt.Sprintf(`{"n":%d}`, i),
+			ctx, id,
+			"default",
+			fmt.Sprintf(`{"n":%d}`, i),
+
 			15*time.Second,
 		)
 		if err != nil {

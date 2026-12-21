@@ -23,10 +23,11 @@ func (q *QueueClient) EnsureGroup(ctx context.Context) error {
 	return nil
 }
 
-func (q *QueueClient) StreamEnqueue(ctx context.Context, id, payload string) error {
+func (q *QueueClient) StreamEnqueue(ctx context.Context, id, jobType, payload string) error {
 	pipe := q.redisClient.TxPipeline()
 	pipe.HSet(ctx, jobKey(id), map[string]any{
 		"id":         id,
+		"type":       jobType,
 		"status":     StatusQueued,
 		"payload":    payload,
 		"retries":    0,

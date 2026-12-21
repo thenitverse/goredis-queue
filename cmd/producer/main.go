@@ -24,7 +24,7 @@ func main() {
 	for i := 1; i <= 10; i++ {
 		jobID := fmt.Sprintf("job-id-%d", i)
 		payload := fmt.Sprintf(`{"n":%d}`, i)
-		if err := q.Enqueue(ctx, jobID, payload); err != nil {
+		if err := q.Enqueue(ctx, jobID, "default", payload); err != nil {
 			log.Printf("Failed to enqueue %s: %v", jobID, err)
 			failed++
 		} else {
@@ -38,13 +38,13 @@ func main() {
 	}
 	fmt.Println("All 10 jobs enqueued successfully.  Exiting...")
 	// Enqueue delayed jobs
-	if err := q.EnqueueDelayed(ctx, "job-id-11", `{"n":11}`, 10*time.Second); err != nil {
+	if err := q.EnqueueDelayed(ctx, "job-id-11", "default", `{"n":11}`, 10*time.Second); err != nil {
 		log.Printf("Failed to enqueue delayed job 11: %v", err)
 	} else {
 		fmt.Println("Scheduled job-id-11 (10 seconds delay)")
 	}
 
-	if err := q.EnqueueDelayed(ctx, "job-id-12", `{"n":12}`, 20*time.Second); err != nil {
+	if err := q.EnqueueDelayed(ctx, "job-id-12", "default", `{"n":12}`, 20*time.Second); err != nil {
 		log.Printf("Failed to enqueue delayed job 12: %v", err)
 	} else {
 		fmt.Println("Scheduled job-id-12 (20 seconds delay)")
