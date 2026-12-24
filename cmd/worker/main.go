@@ -34,20 +34,22 @@ func main() {
 	}
 	defer q.Close()
 
-	log.Printf("worker starting: concurrency=%d", n)
+	quiet := os.Getenv("QUIET") == "1"
+
+	log.Printf("worker starting: concurrency=%d quiet=%v", n, quiet)
 
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runWorker(ctx, q)
+			runWorker(ctx, q, quiet)
 		}()
 	}
 	wg.Wait() // ensures the main function waits for go routines to finish when you stop the worker.
 }
 
-func runWorker(ctx context.Context, q *queue.QueueClient) {
+func runWorker(ctx context.Context, q *queue.QueueClient, quiet bool) {
 	for ctx.Err() == nil {
 		jobID, ok, err := q.Dequeue(ctx, 10*time.Second)
 		if err != nil {
@@ -77,14 +79,18 @@ func runWorker(ctx context.Context, q *queue.QueueClient) {
 			if ferr != nil {
 				log.Printf("fail %s: %v", jobID, ferr)
 			}
-			fmt.Printf("FAILED %s (dead=%v): %v\n", jobID, dead, err)
+			if !quiet {
+				fmt.Printf("FAILED %s (dead=%v): %v\n", jobID, dead, err)
+			}
 			continue
 		}
 
 		if err := q.Complete(bg, jobID); err != nil {
 			log.Printf("complete %s: %v", jobID, err)
 		}
-		fmt.Printf("done %s\n", jobID)
+		if !quiet {
+			fmt.Printf("done %s\n", jobID)
+		}
 	}
 }
 
