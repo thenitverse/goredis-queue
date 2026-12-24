@@ -109,21 +109,25 @@ func (q *QueueClient) Stats(ctx context.Context) (map[string]int64, error) {
 	}, nil
 }
 
+var enqueueScript = redis.NewScript(`
+redis.call('HSET', KEYS[1],
+  'id', ARGV[1],
+  'type', ARGV[2],
+  'status', ARGV[3],
+  'payload', ARGV[4],
+  'retries', '0',
+  'created_at', ARGV[5],
+  'updated_at', ARGV[5]
+)
+redis.call('LPUSH', KEYS[2], ARGV[1])
+return 1
+`)
+
 func (q *QueueClient) Enqueue(ctx context.Context, id, jobType, payload string) error {
 	ts := now()
-	pipe := q.redisClient.Pipeline()
-	pipe.HSet(ctx, jobKey(id), map[string]any{
-		"id":         id,
-		"type":       jobType,
-		"status":     StatusQueued,
-		"payload":    payload,
-		"retries":    0,
-		"created_at": ts,
-		"updated_at": ts,
-	})
-	pipe.LPush(ctx, pendingKey, id)
-	_, err := pipe.Exec(ctx)
-	return err
+	return enqueueScript.Run(ctx, q.redisClient,
+		[]string{jobKey(id), pendingKey},
+		id, jobType, StatusQueued, payload, ts).Err()
 }
 
 var recoverScript = redis.NewScript(`
