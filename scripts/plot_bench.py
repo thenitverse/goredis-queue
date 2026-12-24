@@ -62,6 +62,7 @@ class SeriesStyle:
     color: str
     dashed: bool
     marker: str  # "circle" | "square" | "diamond"
+    is_after: bool = False
     stroke_width: float = 2.8
 
 
@@ -218,36 +219,62 @@ def draw_marker(cx: float, cy: float, marker: str, color: str) -> str:
     return f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="4.6" fill="{color}" stroke="#FFFFFF" stroke-width="1.8" />'
 
 
-def resolve_label_offsets(
-    items: List[Tuple[float, str, str]], min_gap: float = 14.0, y_min: float = 0.0, y_max: float = 1000.0
+def resolve_label_positions(
+    items: List[Tuple[float, str, str]],
+    min_gap: float = 18.0,
+    y_min: float = 0.0,
+    y_max: float = 1000.0,
 ) -> List[Tuple[float, str, str]]:
     """
-    Given [(y_px, text, color), ...] for a single X position, nudge overlapping labels vertically.
-    Returns [(adjusted_y_px, text, color), ...].
+    Given [(point_y_px, text, color), ...] for a single X column, compute
+    non-overlapping label center-Y positions with smart above/below placement.
     """
     if not items:
         return []
-    # Sort top-to-bottom (smallest y first)
-    indexed = sorted(enumerate(items), key=lambda t: t[1][0])
-    ys = [item[1][0] - 10.0 for item in indexed]  # default 10px above point
 
-    # Forward pass: push down if too close
-    for i in range(1, len(ys)):
+    # Sort top-to-bottom (smallest y = highest value first)
+    indexed = sorted(enumerate(items), key=lambda t: t[1][0])
+    n = len(indexed)
+
+    if n == 1:
+        py = indexed[0][1][0]
+        # Prefer above the point; flip below only if very close to top edge
+        ly = py - 14.0 if py - 14.0 >= y_min else py + 15.0
+        ys = [max(y_min, min(y_max, ly))]
+    elif n == 2:
+        py0, py1 = indexed[0][1][0], indexed[1][1][0]
+        if py1 - py0 < 28.0:
+            # Close pair: place upper label ABOVE top point, lower label BELOW bottom point
+            ly0 = py0 - 14.0
+            ly1 = py1 + 15.0
+            # If bottom label would clip into the X-axis, stack both above cleanly
+            if ly1 > y_max:
+                ly1 = min(py1 - 12.0, y_max)
+                ly0 = ly1 - min_gap
+        else:
+            ly0 = py0 - 14.0
+            ly1 = py1 - 14.0
+        ys = [ly0, ly1]
+    else:
+        ys = [item[1][0] - 14.0 for item in indexed]
+
+    # Forward pass: enforce minimum vertical gap
+    for i in range(1, n):
         if ys[i] - ys[i - 1] < min_gap:
             ys[i] = ys[i - 1] + min_gap
 
-    # Keep inside vertical bounds
+    # Clamp inside vertical bounds and re-spread upward if needed
     if ys[-1] > y_max:
         shift = ys[-1] - y_max
         ys = [y - shift for y in ys]
     if ys[0] < y_min:
         shift = y_min - ys[0]
         ys = [y + shift for y in ys]
-        for i in range(1, len(ys)):
+        for i in range(1, n):
             if ys[i] - ys[i - 1] < min_gap:
                 ys[i] = ys[i - 1] + min_gap
 
-    out: List[Optional[Tuple[float, str, str]]] = [None] * len(items)
+    out: List[Optional[Tuple[float, str, str]]] = [None] * n
     for pos, (orig_idx, (_, text, color)) in enumerate(indexed):
         out[orig_idx] = (ys[pos], text, color)
     return [x for x in out if x is not None]
@@ -266,6 +293,8 @@ def render_panel(
     val_fmt,
     axis_fmt,
     min_y_floor: float = 1.0,
+    fixed_ymax: Optional[Tuple[float, List[float]]] = None,
+    label_all_deduped: bool = False,
 ) -> str:
     pad_l, pad_r, pad_t, pad_b = 64.0, 26.0, 50.0, 44.0
     px0 = x0 + pad_l
@@ -281,12 +310,15 @@ def render_panel(
         for v in (data[c],)
     ]
     max_val = max(all_vals) if all_vals else min_y_floor
-    ymax, ticks = nice_max(max_val, min_floor=min_y_floor)
+    if fixed_ymax is not None and max_val <= fixed_ymax[0] * 0.96:
+        ymax, ticks = fixed_ymax
+    else:
+        ymax, ticks = nice_max(max_val, min_floor=min_y_floor)
 
     def x_pos(idx: int) -> float:
         if len(concurrencies) <= 1:
             return px0 + pw / 2.0
-        margin = 34.0
+        margin = 36.0
         usable = max(pw - 2 * margin, 1.0)
         return px0 + margin + (usable * idx / (len(concurrencies) - 1))
 
@@ -367,26 +399,51 @@ def render_panel(
                 f'stroke-linejoin="round"{dash} />'
             )
 
-    # Draw markers & collect labels per X column for collision avoidance
+    # Draw markers & select clean labels per X column
+    four_line_compare = len(series_list) >= 4 and any(s.is_after for s, _ in series_list)
     labels_by_col: Dict[int, List[Tuple[float, str, str]]] = defaultdict(list)
+    seen_text_by_col: Dict[int, set] = defaultdict(set)
+
+    # Draw all markers first
     for style, data in series_list:
         for idx, c in enumerate(concurrencies):
             if c in data and math.isfinite(data[c]):
                 px, py = x_pos(idx), y_pos(data[c])
                 parts.append(draw_marker(px, py, style.marker, style.color))
-                labels_by_col[idx].append((py, val_fmt(data[c]), style.color))
+
+    # Choose which series receive text labels at each X tick:
+    # - In deduped panels (e.g. Cmds/Job), keep one label per unique formatted value per X tick.
+    # - In 4-line comparison panels, label the After series so text never crowds lines.
+    # - Otherwise (1-2 series), label every series (deduplicating identical values at same X).
+    for style, data in series_list:
+        if four_line_compare and not label_all_deduped and not style.is_after:
+            continue
+        for idx, c in enumerate(concurrencies):
+            if c in data and math.isfinite(data[c]):
+                text = val_fmt(data[c])
+                if text in seen_text_by_col[idx]:
+                    continue
+                seen_text_by_col[idx].add(text)
+                py = y_pos(data[c])
+                labels_by_col[idx].append((py, text, style.color))
 
     for idx, col_items in labels_by_col.items():
         px = x_pos(idx)
-        adjusted = resolve_label_offsets(
-            col_items, min_gap=13.5, y_min=py0 + 11.0, y_max=py0 + ph - 6.0
+        adjusted = resolve_label_positions(
+            col_items, min_gap=18.5, y_min=py0 + 11.0, y_max=py0 + ph - 10.0
         )
         for ly, text, color in adjusted:
-            # Subtle white halo behind label for crisp legibility over lines
+            pill_w = max(28.0, len(text) * 6.5 + 10.0)
+            pill_h = 15.0
             parts.append(
-                f'<text x="{px:.2f}" y="{ly:.2f}" font-size="10.5" font-weight="700" '
+                f'<rect x="{px - pill_w / 2:.2f}" y="{ly - pill_h / 2 - 0.5:.2f}" '
+                f'width="{pill_w:.2f}" height="{pill_h:.2f}" rx="4" '
+                f'fill="#FFFFFF" fill-opacity="0.92" stroke="#E2E8F0" stroke-width="0.7" />'
+            )
+            parts.append(
+                f'<text x="{px:.2f}" y="{ly + 3.6:.2f}" font-size="10.5" font-weight="700" '
                 f'fill="{color}" text-anchor="middle" '
-                f'stroke="#FFFFFF" stroke-width="3.2" paint-order="stroke">{escape(text)}</text>'
+                f'stroke="#FFFFFF" stroke-width="3" paint-order="stroke">{escape(text)}</text>'
             )
 
     return "\n".join(parts)
@@ -418,36 +475,36 @@ def build_svg(
     styles: List[Tuple[SeriesStyle, Dict[Tuple[str, int, int], AggregatedPoint], str]] = []
     if mode_filter == "both":
         styles.append((
-            SeriesStyle("before_http", f"{before_label} — HTTP", "#DC2626", dashed=has_after, marker="circle"),
+            SeriesStyle("before_http", f"{before_label} — HTTP", "#DC2626", dashed=has_after, marker="circle", is_after=False),
             before,
             "http",
         ))
         styles.append((
-            SeriesStyle("before_redis", f"{before_label} — Redis", "#EA580C", dashed=has_after, marker="square"),
+            SeriesStyle("before_redis", f"{before_label} — Redis", "#EA580C", dashed=has_after, marker="square", is_after=False),
             before,
             "redis",
         ))
         if has_after and after is not None:
             styles.append((
-                SeriesStyle("after_http", f"{after_label} — HTTP", "#2563EB", dashed=False, marker="circle"),
+                SeriesStyle("after_http", f"{after_label} — HTTP", "#2563EB", dashed=False, marker="circle", is_after=True),
                 after,
                 "http",
             ))
             styles.append((
-                SeriesStyle("after_redis", f"{after_label} — Redis", "#059669", dashed=False, marker="square"),
+                SeriesStyle("after_redis", f"{after_label} — Redis", "#059669", dashed=False, marker="square", is_after=True),
                 after,
                 "redis",
             ))
     else:
         m = modes[0]
         styles.append((
-            SeriesStyle(f"before_{m}", f"{before_label} ({m.upper()})", "#DC2626", dashed=has_after, marker="circle"),
+            SeriesStyle(f"before_{m}", f"{before_label} ({m.upper()})", "#DC2626", dashed=has_after, marker="circle", is_after=False),
             before,
             m,
         ))
         if has_after and after is not None:
             styles.append((
-                SeriesStyle(f"after_{m}", f"{after_label} ({m.upper()})", "#059669", dashed=False, marker="circle"),
+                SeriesStyle(f"after_{m}", f"{after_label} ({m.upper()})", "#059669", dashed=False, marker="circle", is_after=True),
                 after,
                 m,
             ))
@@ -471,9 +528,10 @@ def build_svg(
     jobs_str = f"{int(round(sample_pt.jobs)):,}" if math.isfinite(sample_pt.jobs) else "?"
     runs_str = str(sample_pt.runs)
     if has_after:
+        label_note = "  •  Point labels: After medians (Before & After on Cmds/Job)" if len(styles) >= 4 else ""
         subtitle = (
             f"Median of {runs_str} runs × {jobs_str} jobs/run (WORK_MS={work_ms})  •  "
-            f"Dashed = {before_label}   |   Solid = {after_label}"
+            f"Dashed = {before_label}  |  Solid = {after_label}{label_note}"
         )
     else:
         subtitle = (
@@ -585,6 +643,7 @@ def build_svg(
             val_fmt=fmt_k,
             axis_fmt=fmt_axis_k,
             min_y_floor=1000.0,
+            fixed_ymax=(16000.0, [0.0, 4000.0, 8000.0, 12000.0, 16000.0]),
         )
     )
     svg.append(
@@ -624,6 +683,8 @@ def build_svg(
             val_fmt=fmt_dec,
             axis_fmt=fmt_axis_plain,
             min_y_floor=4.0,
+            fixed_ymax=(16.0, [0.0, 4.0, 8.0, 12.0, 16.0]),
+            label_all_deduped=True,
         )
     )
 
