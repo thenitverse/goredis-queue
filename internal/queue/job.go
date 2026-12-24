@@ -17,17 +17,16 @@ const (
 	deadKey          = "queue:dead"
 	StatusDead       = "DEAD"
 	MaxRetries       = 3
-	seenKey          = "queue:processing:seen"
 )
 const delayedKey = "queue:delayed"
 const StatusScheduled = "SCHEDULED"
 
 var ErrJobNotFound = errors.New("job not found")
 var claimScript = redis.NewScript(`
-if redis.call('EXISTS', KEYS[1]) == 0 then return nil end
-redis.call('SREM', KEYS[2], ARGV[2])
-redis.call('HSET', KEYS[1], 'status', 'PROCESSING', 'updated_at', ARGV[1])
-return redis.call('HGETALL', KEYS[1])
+local kv = redis.call('HGETALL', KEYS[1])
+if #kv == 0 then return nil end
+redis.call('HSET', KEYS[1], 'status', 'PROCESSING', 'claimed_at', ARGV[1], 'updated_at', ARGV[1], 'reaper_seen', '0')
+return kv
 `)
 
 type Job struct {
@@ -38,6 +37,7 @@ type Job struct {
 	Retries   int    `redis:"retries"   json:"retries"`
 	Error     string `redis:"error"     json:"error"`
 	CreatedAt int64  `redis:"created_at" json:"created_at"`
+	ClaimedAt int64  `redis:"claimed_at" json:"claimed_at"`
 	UpdatedAt int64  `redis:"updated_at" json:"updated_at"`
 }
 
@@ -51,16 +51,20 @@ func now() int64 {
 }
 
 func (q *QueueClient) Claim(ctx context.Context, id string) (*Job, error) {
+	ts := now()
 	kv, err := claimScript.Run(ctx, q.redisClient,
-		[]string{jobKey(id), seenKey}, now(), id).StringSlice()
+		[]string{jobKey(id)}, ts).StringSlice()
 	if errors.Is(err, redis.Nil) {
 		return nil, ErrJobNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	return jobFromPairs(kv), nil
-
+	j := jobFromPairs(kv)
+	j.Status = StatusProcessing
+	j.ClaimedAt = ts
+	j.UpdatedAt = ts
+	return j, nil
 }
 func jobFromPairs(kv []string) *Job {
 	j := &Job{}
@@ -81,6 +85,8 @@ func jobFromPairs(kv []string) *Job {
 			j.Retries, _ = strconv.Atoi(v)
 		case "created_at":
 			j.CreatedAt, _ = strconv.ParseInt(v, 10, 64)
+		case "claimed_at":
+			j.ClaimedAt, _ = strconv.ParseInt(v, 10, 64)
 		case "updated_at":
 			j.UpdatedAt, _ = strconv.ParseInt(v, 10, 64)
 		}
@@ -104,15 +110,16 @@ func (q *QueueClient) Stats(ctx context.Context) (map[string]int64, error) {
 }
 
 func (q *QueueClient) Enqueue(ctx context.Context, id, jobType, payload string) error {
-	pipe := q.redisClient.TxPipeline()
+	ts := now()
+	pipe := q.redisClient.Pipeline()
 	pipe.HSet(ctx, jobKey(id), map[string]any{
 		"id":         id,
 		"type":       jobType,
 		"status":     StatusQueued,
 		"payload":    payload,
 		"retries":    0,
-		"created_at": now(),
-		"updated_at": now(),
+		"created_at": ts,
+		"updated_at": ts,
 	})
 	pipe.LPush(ctx, pendingKey, id)
 	_, err := pipe.Exec(ctx)
@@ -120,33 +127,32 @@ func (q *QueueClient) Enqueue(ctx context.Context, id, jobType, payload string) 
 }
 
 var recoverScript = redis.NewScript(`
--- KEYS: processing, pending, dead, job hash, seen set
+-- KEYS: processing, pending, dead, job hash
 -- ARGV: id, now, maxAgeMs, maxRetries
 local id = ARGV[1]
 if not redis.call('LPOS', KEYS[1], id) then
-  redis.call('SREM', KEYS[5], id)          -- already acked
   return 0
 end
-local status = redis.call('HGET', KEYS[4], 'status')
+local vals = redis.call('HMGET', KEYS[4], 'status', 'updated_at', 'reaper_seen')
+local status = vals[1]
 if status == 'PROCESSING' then
-  local upd = tonumber(redis.call('HGET', KEYS[4], 'updated_at') or '0')
+  local upd = tonumber(vals[2]) or 0
   if tonumber(ARGV[2]) - upd < tonumber(ARGV[3]) then return 0 end
 elseif status then
-  if redis.call('SISMEMBER', KEYS[5], id) == 0 then
-    redis.call('SADD', KEYS[5], id)        -- first sighting: wait a tick
+  if vals[3] ~= '1' then
+    redis.call('HSET', KEYS[4], 'reaper_seen', '1') -- first sighting: wait a tick
     return 0
   end
 end
-redis.call('SREM', KEYS[5], id)
 redis.call('LREM', KEYS[1], 1, id)
-if not status then return 0 end           -- hash missing: drop orphan ID
+if not status then return 0 end -- hash missing: drop orphan ID
 local retries = redis.call('HINCRBY', KEYS[4], 'retries', 1)
 if retries >= tonumber(ARGV[4]) then
-  redis.call('HSET', KEYS[4], 'status', 'DEAD', 'error', 'worker crashed', 'updated_at', ARGV[2])
+  redis.call('HSET', KEYS[4], 'status', 'DEAD', 'error', 'worker crashed', 'updated_at', ARGV[2], 'reaper_seen', '0')
   redis.call('LPUSH', KEYS[3], id)
   return 2
 end
-redis.call('HSET', KEYS[4], 'status', 'QUEUED', 'updated_at', ARGV[2])
+redis.call('HSET', KEYS[4], 'status', 'QUEUED', 'updated_at', ARGV[2], 'reaper_seen', '0')
 redis.call('LPUSH', KEYS[2], id)
 return 1
 `)
@@ -159,7 +165,7 @@ func (q *QueueClient) RecoverStale(ctx context.Context, maxAge time.Duration) (i
 	recovered := 0
 	for _, id := range ids {
 		n, err := recoverScript.Run(ctx, q.redisClient,
-			[]string{processingKey, pendingKey, deadKey, jobKey(id), seenKey},
+			[]string{processingKey, pendingKey, deadKey, jobKey(id)},
 			id, now(), maxAge.Milliseconds(), MaxRetries).Int()
 		if err != nil {
 			return recovered, err
@@ -245,12 +251,16 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
+var completeScript = redis.NewScript(`
+redis.call('LREM', KEYS[1], 1, ARGV[1])
+redis.call('HSET', KEYS[2], 'status', 'COMPLETED', 'updated_at', ARGV[2])
+return 1
+`)
+
 func (q *QueueClient) Complete(ctx context.Context, id string) error {
-	pipe := q.redisClient.TxPipeline()
-	pipe.LRem(ctx, processingKey, 1, id)
-	pipe.HSet(ctx, jobKey(id), "status", StatusCompleted, "updated_at", now())
-	_, err := pipe.Exec(ctx)
-	return err
+	return completeScript.Run(ctx, q.redisClient,
+		[]string{processingKey, jobKey(id)},
+		id, now()).Err()
 }
 
 func (q *QueueClient) Fail(ctx context.Context, id, errMsg string) (bool, error) {
