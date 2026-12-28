@@ -27,7 +27,7 @@ HTTP client -> cmd/api (:8080)
 
 Instead of putting full JSON payloads inside queue lists, the payload lives in a `job:<id>` hash and the lists only carry job IDs. That keeps queue operations small and lets the API inspect a job in one lookup.
 
-I used Redis Lists with Lua scripts instead of Redis Streams to keep the FIFO model simple, stay in full control of delayed/retry scheduling and the `reaper_seen` flag, and avoid managing stream trimming (`XDEL`/`XTRIM`).
+I used Redis Lists with Lua scripts instead of Redis Streams to keep the FIFO model simple.
 
 ### Job lifecycle
 
