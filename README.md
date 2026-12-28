@@ -8,7 +8,7 @@ I built this to learn how job queues actually hold up under crashes and load, wi
 
 ## How it works
 
-There are four small Go binaries that only talk to Redis, never directly to each other:
+There are four services that only talk to Redis, not directly to each other (plus benchmark and CLI test tools under `cmd/`):
 
 ```text
 HTTP client -> cmd/api (:8080)
@@ -26,6 +26,8 @@ HTTP client -> cmd/api (:8080)
 ```
 
 Instead of putting full JSON payloads inside queue lists, the payload lives in a `job:<id>` hash and the lists only carry job IDs. That keeps queue operations small and lets the API inspect a job in one lookup.
+
+I used Redis Lists with Lua scripts instead of Redis Streams to keep the FIFO model simple, stay in full control of delayed/retry scheduling and the `reaper_seen` flag, and avoid managing stream trimming (`XDEL`/`XTRIM`). (I experimented with Streams briefly earlier and removed the unused file after sticking with Lists.)
 
 ### Job lifecycle
 
@@ -114,62 +116,5 @@ Moving `Enqueue`, `Claim`, and `Complete` to Lua and storing `reaper_seen` direc
 | `BLMOVE` (+50 idle workers) | 10,050 | 10,050 |
 | **Queue total** | **140,000** | **100,000 (-28.6%)** |
 
-I tried a 9-command version using a `Pipeline()` for `Enqueue` first, then decided to pay 1 extra command for `enqueueScript` so a dropped connection cannot leave a hash saved without its ID in `queue:pending`.
+I tried a 9-command version using a `Pipeline()` for `Enqueue` first, then decided to pay 1 extra command for
 
-## Crash test (`kill -9`)
-
-Both tests used `cmd/reaper -stale 2s -interval 250ms` against live worker processes:
-
-- **Clean run** (200 jobs, `WORK_MS=200`, `CONCURRENCY=20`): finished in `2.059s` with `completed=200`, `failed=0`, `dead=0`, `retried_jobs=0` (no false recoveries).
-- **`kill -9` mid-drain** (200 jobs, 2 workers x `CONCURRENCY=10`, `WORK_MS=500`): killed `worker1` at `t=1.0s` while 20 jobs were in `processing` and 140 were in `pending`. The surviving worker and reaper finished in `9.083s`. Final Redis state: `completed=200`, `failed=0`, `dead=0`, `retried_jobs=10`, all queues empty. Reaper logged `recovered 10 stale job(s)`.
-
-## Benchmarks (100k jobs, median of 3 runs)
-
-All runs happened on one machine with Go on the host and `redis:alpine` in Docker, using 50 concurrent producers (30 runs / 3M jobs after optimization, 0 failed enqueues). Raw numbers are in `benchmark_results_100k.csv` and `benchmark_results_100k_after.csv`.
-
-### After optimization (10 cmds/job)
-
-| Mode | Work (ms) | Workers | Throughput (jobs/s) | p99 (ms) | Avg Redis ops/s | Cmds/job |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| http | 0 | 10 | 9,264 | 7,616 | 92,852 | 10.02 |
-| http | 0 | 50 | 12,559 | 3,530 | 125,729 | 10.01 |
-| http | 0 | 100 | 12,281 | 1,868 | 122,889 | 10.01 |
-| http | 0 | 500 | 11,569 | 8 | 115,692 | 10.00 |
-| http | 100 | 500 | 4,824 | 16,740 | 48,486 | 10.05 |
-| redis | 0 | 10 | 9,627 | 8,001 | 96,517 | 10.03 |
-| redis | 0 | 50 | 13,117 | 3,833 | 131,347 | 10.01 |
-| redis | 0 | 100 | 13,567 | 1,962 | 135,768 | 10.01 |
-| redis | 0 | 500 | 10,084 | 9 | 100,855 | 10.00 |
-| redis | 100 | 500 | 4,814 | 17,526 | 48,411 | 10.06 |
-
-*(The small extras above `10.00` in cmds/job are the `10ms` `GET /stats` polling calls, `INFO stats`, and idle `BLMOVE`s during each run. Dispatch latency is measured after draining so it does not skew drain time.)*
-
-### What actually surprised me
-
-I expected cutting 28.6% of Redis commands to give a much bigger speedup. Instead, average Redis ops/sec dropped by roughly 25 to 30%, while peak throughput only moved from **13,089 to 13,567 jobs/s (+3.7%)** (HTTP mode improved at C=50, 100, and 500 by +2.0%, +5.7%, and +1.8%). On realistic 100ms jobs (theoretical ceiling 5,000 jobs/s with 500 workers), throughput stayed right around **4,814 to 4,824 jobs/s (~96.5% efficiency)** while Redis load dropped from ~67.8k to ~48.4k ops/s.
-
-That makes sense once you look at the requests: every job still makes **4 sequential network round-trips** (`Enqueue`, `BLMOVE`, `Claim`, `Complete`). On 0ms jobs, waiting on socket reads, parses, and replies on Redis's single thread (plus Lua overhead and `LREM` contention at 500 workers) caps throughput before the reduced command count can help much more.
-
-## Tests and reproducing the benchmarks
-
-```bash
-# Integration tests (needs Redis on localhost:6379; flushes the DB)
-go test -v ./internal/queue
-
-# Re-run the 100k sweeps
-CSV=benchmark_results_100k_after.csv ./scripts/run_bench.sh
-MODE=redis FRESH_CSV=0 CSV=benchmark_results_100k_after.csv ./scripts/run_bench.sh
-
-# Rebuild the comparison chart
-python3 scripts/plot_bench.py \
-  --before benchmark_results_100k.csv \
-  --after benchmark_results_100k_after.csv
-```
-
-## Known limitations and next ideas
-
-- **At-least-once delivery:** If a worker finishes an external side effect and crashes before `Complete` runs, the reaper will re-queue the job, so real handlers need to be idempotent.
-- **List scanning in `queue:processing`:** `LREM` and `LRANGE 0 -1` are `O(N)`. Switching `processing` to a sorted set keyed by deadline would make removals `O(log N)` and let the reaper fetch only expired jobs.
-- **Fewer round-trips:** Batching claims/acks or merging `Dequeue` and `Claim` would help get past the 4-RTT ceiling.
-- **`Fail` is still a read + `TxPipeline`:** Moving it to Lua would avoid the extra `GetJob` read on failures.
-- **Worker autoscaling:** Right now worker concurrency is fixed at startup. Scaling between min and max workers based on `queue:pending` depth is next on the list.
