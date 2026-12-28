@@ -25,10 +25,21 @@ func main() {
 		n = v
 	}
 
+	workMS := 2000
+	if v, err := strconv.Atoi(os.Getenv("WORK_MS")); err == nil && v >= 0 {
+		workMS = v
+	}
+	workDuration := time.Duration(workMS) * time.Millisecond
+
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "localhost:6379"
+	}
+
 	// Each goroutine issues its Redis calls sequentially, so it holds at most
 	// one connection at a time (including while blocked in BLMove). Size the
 	// pool to n plus a little headroom so no goroutine waits on the pool.
-	q, err := queue.NewQueueClientWithPool(ctx, "localhost:6379", n+10)
+	q, err := queue.NewQueueClientWithPool(ctx, redisAddr, n+10)
 	if err != nil {
 		log.Fatalf("worker failed to connect to redis: %v", err)
 	}
@@ -36,20 +47,20 @@ func main() {
 
 	quiet := os.Getenv("QUIET") == "1"
 
-	log.Printf("worker starting: concurrency=%d quiet=%v", n, quiet)
+	log.Printf("worker starting: concurrency=%d work_ms=%d quiet=%v", n, workMS, quiet)
 
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runWorker(ctx, q, quiet)
+			runWorker(ctx, q, workDuration, quiet)
 		}()
 	}
 	wg.Wait() // ensures the main function waits for go routines to finish when you stop the worker.
 }
 
-func runWorker(ctx context.Context, q *queue.QueueClient, quiet bool) {
+func runWorker(ctx context.Context, q *queue.QueueClient, workDuration time.Duration, quiet bool) {
 	for ctx.Err() == nil {
 		jobID, ok, err := q.Dequeue(ctx, 10*time.Second)
 		if err != nil {
@@ -74,7 +85,7 @@ func runWorker(ctx context.Context, q *queue.QueueClient, quiet bool) {
 			continue
 		}
 
-		if err := process(job); err != nil {
+		if err := process(job, workDuration); err != nil {
 			dead, ferr := q.Fail(bg, jobID, err.Error())
 			if ferr != nil {
 				log.Printf("fail %s: %v", jobID, ferr)
@@ -94,16 +105,14 @@ func runWorker(ctx context.Context, q *queue.QueueClient, quiet bool) {
 	}
 }
 
-func process(job *queue.Job) error {
+func process(job *queue.Job, workDuration time.Duration) error {
 	if strings.Contains(job.Payload, `"fail":true`) {
 		return errors.New("simulated failure")
 	}
 
-	ms := 2000
-	if v, err := strconv.Atoi(os.Getenv("WORK_MS")); err == nil {
-		ms = v
+	if workDuration > 0 {
+		time.Sleep(workDuration)
 	}
-	time.Sleep(time.Duration(ms) * time.Millisecond)
 
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/thenitverse/goredis-queue/internal/queue"
@@ -12,7 +13,12 @@ import (
 func main() {
 	ctx := context.Background()
 
-	q, err := queue.NewQueueClient(ctx, "localhost:6379")
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "localhost:6379"
+	}
+
+	q, err := queue.NewQueueClient(ctx, redisAddr)
 	if err != nil {
 		log.Fatalf("Producer failed to connect to redis: %v", err)
 	}

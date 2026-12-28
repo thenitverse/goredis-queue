@@ -22,7 +22,7 @@ type server struct {
 type createReq struct {
 	Type         string          `json:"type"`
 	Payload      json.RawMessage `json:"payload"`
-	DelaySeconds int             `json:"delayed_seconds"`
+	DelaySeconds int             `json:"delay_seconds"`
 }
 
 func newID() string {
@@ -97,7 +97,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	q, err := queue.NewQueueClient(ctx, "localhost:6379")
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "localhost:6379"
+	}
+
+	q, err := queue.NewQueueClient(ctx, redisAddr)
 	if err != nil {
 		log.Fatalf("api failed to connect to redis: %v", err)
 

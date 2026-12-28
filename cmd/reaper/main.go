@@ -33,7 +33,12 @@ func main() {
 	)
 	defer stop()
 
-	q, err := queue.NewQueueClient(ctx, "localhost:6379")
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "localhost:6379"
+	}
+
+	q, err := queue.NewQueueClient(ctx, redisAddr)
 	if err != nil {
 		log.Fatalf("reaper failed to connect to Redis: %v", err)
 	}

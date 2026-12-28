@@ -18,7 +18,12 @@ func main() {
 	)
 	defer stop()
 
-	q, err := queue.NewQueueClient(ctx, "localhost:6379")
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "localhost:6379"
+	}
+
+	q, err := queue.NewQueueClient(ctx, redisAddr)
 	if err != nil {
 		log.Fatalf("scheduler failed to connect to redis: %v", err)
 
@@ -26,14 +31,22 @@ func main() {
 	defer q.Close()
 	log.Println("Scheduler started...")
 
+	const batchSize = 100
 	moveDue := func() {
-		n, err := q.MoveDue(ctx, 100)
-		if err != nil {
-			log.Printf("move due error: %v", err)
-			return
+		total := 0
+		for ctx.Err() == nil {
+			n, err := q.MoveDue(ctx, batchSize)
+			if err != nil {
+				log.Printf("move due error: %v", err)
+				break
+			}
+			total += n
+			if n < batchSize {
+				break
+			}
 		}
-		if n > 0 {
-			log.Printf("moved %d due job(s)", n)
+		if total > 0 {
+			log.Printf("moved %d due job(s)", total)
 		}
 	}
 	moveDue()
