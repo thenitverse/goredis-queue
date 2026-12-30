@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 func newTestQueue(t *testing.T) *QueueClient {
@@ -210,5 +212,192 @@ func TestRecoverStalePostClaimAndDeadLetterAndOrphan(t *testing.T) {
 	procLen, err := q.redisClient.LLen(ctx, processingKey).Result()
 	if err != nil || procLen != 0 {
 		t.Fatalf("processing len after orphan drop = (%d, %v), want (0, nil)", procLen, err)
+	}
+}
+
+func TestFailRetryBackoffAndDeadLetter(t *testing.T) {
+	ctx := context.Background()
+	q := newTestQueue(t)
+
+	const id = "fail-job-1"
+	if err := q.Enqueue(ctx, id, "email", `{"to":"a@b.com"}`); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	expectedBackoffs := []int64{2000, 4000}
+
+	for attempt := 1; attempt <= MaxRetries; attempt++ {
+		gotID, ok, err := q.Dequeue(ctx, time.Second)
+		if err != nil || !ok || gotID != id {
+			t.Fatalf("attempt %d Dequeue = (%q, %v, %v), want (%q, true, nil)", attempt, gotID, ok, err, id)
+		}
+		if _, err := q.Claim(ctx, id); err != nil {
+			t.Fatalf("attempt %d Claim: %v", attempt, err)
+		}
+
+		before := time.Now().UnixMilli()
+		dead, err := q.Fail(ctx, id, "simulated failure")
+		after := time.Now().UnixMilli()
+		if err != nil {
+			t.Fatalf("attempt %d Fail: %v", attempt, err)
+		}
+
+		procLen, err := q.redisClient.LLen(ctx, processingKey).Result()
+		if err != nil || procLen != 0 {
+			t.Fatalf("attempt %d processing len = (%d, %v), want (0, nil)", attempt, procLen, err)
+		}
+
+		job, err := q.GetJob(ctx, id)
+		if err != nil {
+			t.Fatalf("attempt %d GetJob: %v", attempt, err)
+		}
+		if job.Retries != attempt || job.Error != "simulated failure" {
+			t.Fatalf("attempt %d job = %+v, want retries=%d error=%q", attempt, job, attempt, "simulated failure")
+		}
+		seen, err := q.redisClient.HGet(ctx, jobKey(id), "reaper_seen").Result()
+		if err != nil || seen != "0" {
+			t.Fatalf("attempt %d reaper_seen = (%q, %v), want (0, nil)", attempt, seen, err)
+		}
+
+		if attempt < MaxRetries {
+			if dead {
+				t.Fatalf("attempt %d Fail returned dead=true, want false", attempt)
+			}
+			if job.Status != StatusScheduled {
+				t.Fatalf("attempt %d status = %q, want %q", attempt, job.Status, StatusScheduled)
+			}
+
+			score, err := q.redisClient.ZScore(ctx, delayedKey, id).Result()
+			if err != nil {
+				t.Fatalf("attempt %d ZScore delayed: %v", attempt, err)
+			}
+			wantDelay := expectedBackoffs[attempt-1]
+			minScore := float64(before + wantDelay - 50)
+			maxScore := float64(after + wantDelay + 50)
+			if score < minScore || score > maxScore {
+				t.Fatalf("attempt %d delayed score = %.0f, want in [%.0f, %.0f] (~%dms backoff)", attempt, score, minScore, maxScore, wantDelay)
+			}
+
+			deadLen, err := q.redisClient.LLen(ctx, deadKey).Result()
+			if err != nil || deadLen != 0 {
+				t.Fatalf("attempt %d dead len = (%d, %v), want (0, nil)", attempt, deadLen, err)
+			}
+
+			// Make the delayed retry immediately due so the next iteration can dequeue it.
+			if err := q.redisClient.ZAdd(ctx, delayedKey, redis.Z{Score: 0, Member: id}).Err(); err != nil {
+				t.Fatalf("attempt %d ZAdd make due: %v", attempt, err)
+			}
+			moved, err := q.MoveDue(ctx, 10)
+			if err != nil || moved != 1 {
+				t.Fatalf("attempt %d MoveDue = (%d, %v), want (1, nil)", attempt, moved, err)
+			}
+		} else {
+			if !dead {
+				t.Fatalf("attempt %d Fail returned dead=false, want true", attempt)
+			}
+			if job.Status != StatusDead {
+				t.Fatalf("attempt %d status = %q, want %q", attempt, job.Status, StatusDead)
+			}
+			delayedCard, err := q.redisClient.ZCard(ctx, delayedKey).Result()
+			if err != nil || delayedCard != 0 {
+				t.Fatalf("final delayed card = (%d, %v), want (0, nil)", delayedCard, err)
+			}
+			deadIDs, err := q.redisClient.LRange(ctx, deadKey, 0, -1).Result()
+			if err != nil || len(deadIDs) != 1 || deadIDs[0] != id {
+				t.Fatalf("dead list = (%v, %v), want ([%s], nil)", deadIDs, err, id)
+			}
+		}
+	}
+}
+
+func TestFailAfterReaperRecoveryIsNoOp(t *testing.T) {
+	ctx := context.Background()
+	q := newTestQueue(t)
+
+	const id = "reaper-race-1"
+	if err := q.Enqueue(ctx, id, "work", `{}`); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if _, ok, err := q.Dequeue(ctx, time.Second); err != nil || !ok {
+		t.Fatalf("Dequeue: ok=%v err=%v", ok, err)
+	}
+	if _, err := q.Claim(ctx, id); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	// Backdate updated_at so RecoverStale recovers the job out of queue:processing.
+	oldTS := time.Now().Add(-2 * time.Minute).UnixMilli()
+	if err := q.redisClient.HSet(ctx, jobKey(id), "updated_at", oldTS).Err(); err != nil {
+		t.Fatalf("backdate updated_at: %v", err)
+	}
+	n, err := q.RecoverStale(ctx, 30*time.Second)
+	if err != nil || n != 1 {
+		t.Fatalf("RecoverStale = (%d, %v), want (1, nil)", n, err)
+	}
+
+	beforeFail, err := q.GetJob(ctx, id)
+	if err != nil {
+		t.Fatalf("GetJob after recovery: %v", err)
+	}
+	if beforeFail.Status != StatusQueued || beforeFail.Retries != 1 {
+		t.Fatalf("recovered job = %+v, want QUEUED/1", beforeFail)
+	}
+
+	// Stale worker tries to Fail after reaper already removed the ID from queue:processing.
+	dead, err := q.Fail(ctx, id, "stale worker error")
+	if err != nil || dead {
+		t.Fatalf("stale Fail = (%v, %v), want (false, nil)", dead, err)
+	}
+
+	delayedCard, err := q.redisClient.ZCard(ctx, delayedKey).Result()
+	if err != nil || delayedCard != 0 {
+		t.Fatalf("delayed card = (%d, %v), want (0, nil)", delayedCard, err)
+	}
+	deadLen, err := q.redisClient.LLen(ctx, deadKey).Result()
+	if err != nil || deadLen != 0 {
+		t.Fatalf("dead len = (%d, %v), want (0, nil)", deadLen, err)
+	}
+
+	afterFail, err := q.GetJob(ctx, id)
+	if err != nil {
+		t.Fatalf("GetJob after stale Fail: %v", err)
+	}
+	if afterFail.Status != beforeFail.Status ||
+		afterFail.Retries != beforeFail.Retries ||
+		afterFail.Error != beforeFail.Error ||
+		afterFail.UpdatedAt != beforeFail.UpdatedAt {
+		t.Fatalf("job hash mutated by stale Fail: before=%+v after=%+v", beforeFail, afterFail)
+	}
+}
+
+func TestFailMissingHashDoesNotCreatePhantom(t *testing.T) {
+	ctx := context.Background()
+	q := newTestQueue(t)
+
+	const id = "orphan-fail-1"
+	if err := q.redisClient.LPush(ctx, processingKey, id).Err(); err != nil {
+		t.Fatalf("LPush orphan: %v", err)
+	}
+
+	dead, err := q.Fail(ctx, id, "boom")
+	if err != nil || dead {
+		t.Fatalf("orphan Fail = (%v, %v), want (false, nil)", dead, err)
+	}
+
+	procLen, err := q.redisClient.LLen(ctx, processingKey).Result()
+	if err != nil || procLen != 0 {
+		t.Fatalf("processing len = (%d, %v), want (0, nil)", procLen, err)
+	}
+	exists, err := q.redisClient.Exists(ctx, jobKey(id)).Result()
+	if err != nil || exists != 0 {
+		t.Fatalf("phantom hash exists = (%d, %v), want (0, nil)", exists, err)
+	}
+	delayedCard, err := q.redisClient.ZCard(ctx, delayedKey).Result()
+	if err != nil || delayedCard != 0 {
+		t.Fatalf("delayed card = (%d, %v), want (0, nil)", delayedCard, err)
+	}
+	deadLen, err := q.redisClient.LLen(ctx, deadKey).Result()
+	if err != nil || deadLen != 0 {
+		t.Fatalf("dead len = (%d, %v), want (0, nil)", deadLen, err)
 	}
 }

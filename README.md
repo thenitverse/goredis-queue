@@ -36,7 +36,7 @@ I used Redis Lists with Lua scripts instead of Redis Streams to keep the FIFO mo
 3. **Claim:** `claimScript` (Lua) reads the hash, sets `status=PROCESSING`, updates `claimed_at`/`updated_at`, and resets `reaper_seen=0`. If the hash is missing, it returns `nil` instead of creating a blank hash.
 4. **Finish or retry:**
    - On success, `completeScript` (Lua) removes the ID from `queue:processing` and sets `status=COMPLETED` atomically.
-   - On failure, `Fail` increments `retries` and moves the job to `queue:delayed` using exponential backoff (`2s`, then `4s`, formula `2^(attempt-1) * 2s`, capped at `60s`). After `3` attempts, it moves to `queue:dead`.
+   - On failure, `failScript` (Lua) atomically checks and removes the job from `queue:processing` (preventing duplicates if already recovered), increments `retries`, and moves it to `queue:delayed` using exponential backoff (`2s`, then `4s`, formula `2^(attempt-1) * 2s`, capped at `60s`) or to `queue:dead` after `3` attempts.
 5. **Delayed jobs and retries:** `cmd/scheduler` moves due jobs from `queue:delayed` back to `queue:pending` using `moveDueScript` (Lua). Because retries also live in `queue:delayed`, the scheduler needs to be running for retries to fire.
 6. **Crash recovery:** `cmd/reaper` checks `queue:processing` and runs `recoverScript` (Lua) for each ID:
    - If `status=PROCESSING` and `updated_at` is older than the stale threshold (default `45s`), it re-queues the job (or sends it to `queue:dead` on retry 3).
@@ -177,5 +177,4 @@ python3 scripts/plot_bench.py \
 - **No auth or rate limiting:** `cmd/api` has no authentication or rate limiting and is meant for local or internal use, not direct public exposure.
 - **List scanning in `queue:processing`:** `LREM` and `LRANGE 0 -1` are `O(N)`. Switching `processing` to a sorted set keyed by deadline would make removals `O(log N)` and let the reaper fetch only expired jobs.
 - **Fewer round-trips:** Batching claims/acks or merging `Dequeue` and `Claim` would help get past the 4-RTT ceiling.
-- **`Fail` is still a read + `TxPipeline`:** Moving it to Lua would avoid the extra `GetJob` read on failures.
 - **Worker autoscaling:** Right now worker concurrency is fixed at startup. Scaling between min and max workers based on `queue:pending` depth is next on the list.

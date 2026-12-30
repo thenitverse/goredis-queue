@@ -247,14 +247,6 @@ func (q *QueueClient) MoveDue(ctx context.Context, limit int) (int, error) {
 	).Int()
 }
 
-func backoff(attempt int) time.Duration {
-	d := time.Duration(1<<(attempt-1)) * 2 * time.Second
-	if d > time.Minute {
-		d = time.Minute
-	}
-	return d
-}
-
 var completeScript = redis.NewScript(`
 redis.call('LREM', KEYS[1], 1, ARGV[1])
 redis.call('HSET', KEYS[2], 'status', 'COMPLETED', 'updated_at', ARGV[2])
@@ -267,26 +259,47 @@ func (q *QueueClient) Complete(ctx context.Context, id string) error {
 		id, now()).Err()
 }
 
+var failScript = redis.NewScript(`
+-- KEYS: processing, job hash, delayed, dead
+-- ARGV: id, errMsg, nowMs, maxRetries, baseDelayMs, maxDelayMs, statusDead, statusScheduled
+local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
+if removed == 0 then
+  return 0
+end
+if redis.call('EXISTS', KEYS[2]) == 0 then
+  return -1
+end
+local attempts = redis.call('HINCRBY', KEYS[2], 'retries', 1)
+if attempts >= tonumber(ARGV[4]) then
+  redis.call('HSET', KEYS[2], 'status', ARGV[7], 'error', ARGV[2], 'updated_at', ARGV[3], 'reaper_seen', '0')
+  redis.call('LPUSH', KEYS[4], ARGV[1])
+  return 2
+end
+local delayMs = tonumber(ARGV[5]) * (2 ^ (attempts - 1))
+local capMs = tonumber(ARGV[6])
+if delayMs > capMs then
+  delayMs = capMs
+end
+local runAt = tonumber(ARGV[3]) + delayMs
+redis.call('HSET', KEYS[2], 'status', ARGV[8], 'error', ARGV[2], 'updated_at', ARGV[3], 'reaper_seen', '0')
+redis.call('ZADD', KEYS[3], runAt, ARGV[1])
+return 1
+`)
+
 func (q *QueueClient) Fail(ctx context.Context, id, errMsg string) (bool, error) {
-	job, err := q.GetJob(ctx, id)
+	res, err := failScript.Run(ctx, q.redisClient,
+		[]string{processingKey, jobKey(id), delayedKey, deadKey},
+		id,
+		errMsg,
+		now(),
+		MaxRetries,
+		int64(2*time.Second/time.Millisecond),
+		int64(time.Minute/time.Millisecond),
+		StatusDead,
+		StatusScheduled,
+	).Int()
 	if err != nil {
 		return false, err
 	}
-	attempts := job.Retries + 1
-	dead := attempts >= MaxRetries
-
-	pipe := q.redisClient.TxPipeline()
-	pipe.LRem(ctx, processingKey, 1, id)
-	pipe.HIncrBy(ctx, jobKey(id), "retries", 1)
-	if dead {
-		pipe.HSet(ctx, jobKey(id), "status", StatusDead, "error", errMsg, "updated_at", now())
-		pipe.LPush(ctx, deadKey, id)
-	} else {
-		runAt := time.Now().Add(backoff(attempts)).UnixMilli()
-		pipe.HSet(ctx, jobKey(id), "status", StatusScheduled, "error", errMsg, "updated_at", now())
-		pipe.ZAdd(ctx, delayedKey, redis.Z{Score: float64(runAt), Member: id})
-
-	}
-	_, err = pipe.Exec(ctx)
-	return dead, err
+	return res == 2, nil
 }
